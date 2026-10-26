@@ -100,32 +100,60 @@ V_node, _ = model(x, y)
 ## Key configuration
 
 - **`CircuitModelConfig`** — solver settings: `optimizer` (`'lbfgs'` default, or
-  `'adam'`), `N_optim_steps`, `optim_lr`, `mode` (`'cocontent'` or `'current'`),
-  `HIGH_voltage` / `LOW_voltage`, `use_sparse`, `use_gpu`.
+  `'adam'`), `N_optim_steps`, `optim_lr`, `HIGH_voltage` / `LOW_voltage`,
+  `use_sparse`, `use_gpu`, `dtype`.
 - **`CLTrainingConfig`** (and per-rule variants) — learning settings:
   `batch_size`, `N_epochs` *or* `N_batches`, `eta` (nudge strength), `alpha`
   (learning rate), `clamp_method` (`'MSE'`, `'overclamping'`, `'cross_entropy'`,
   …), and `parameter_update_method` (`None`/`'sgd'` applies raw learning-rule
   steps; `'adam'` preconditions them with Adam, configured via
-  `adam_config=AdamConfig(lr=...)`).
+  `adam_config=AdamConfig(lr=...)`), and `seed` (batch sampling uses torch's RNG,
+  so `torch.manual_seed` makes runs reproducible; `seed` gives the run its own
+  generator instead).
 - **Elements** carry `param_ranges` (parameters are clamped to these each step),
   `init_mode` (`'geometric_mean'`, `'constant'`, `'uniform'`, `'normal'`), and
   per-parameter `learning_rates`.
 
 ## Available learning rules (`learning.py`)
 
-`CoupledLearning` (main), `CoupledLearningEtaZero`, `SymmetricCoupledLearning`,
-`GeoCoupledLearning`, `AdjointLearning`, `InvariantLearning`,
-`NCCoupledLearning` (noise-contrastive). All share the same
-`(X, Y, model, config)` signature. `TestClassificationAccuracy` evaluates a
-trained model.
+All rules share the signature `Fn(X, Y, model, config=None, **params)`: pass a
+config dataclass, or its fields as keyword arguments. Each returns a `history`
+dict holding the parameter trajectory per element plus per-batch `loss` and
+`accuracy`. Every rule supports `parameter_update_method='adam'` and `seed`.
+
+| Rule | Config | Phases per batch | Update for each edge |
+|---|---|---|---|
+| `CoupledLearning` (main) | `CLTrainingConfig` | free + clamped | `α/η · (∂ρ/∂θ(V_F) − ∂ρ/∂θ(V_C))` |
+| `SymmetricCoupledLearning` | `CLTrainingConfig` | free + clamped at `y_F ± (y_C − y_F)` | `α/(2η) · (∂ρ/∂θ(V_C⁻) − ∂ρ/∂θ(V_C⁺))` |
+| `CoupledLearningEtaZero` | `CLTrainingConfig` | free + outputs clamped to the targets | `−α · V_F · (V_T − V_F)`: the η → 0 limit for linear resistors |
+| `NaiveCoupledLearning` | `CLTrainingConfig` | as `CoupledLearning` | `α/(2η) · (V_F² − V_C²)`, whatever the element |
+| `NaiveSymmetricCoupledLearning` | `CLTrainingConfig` | as `SymmetricCoupledLearning` | `α/(4η) · (V_C⁻² − V_C⁺²)`, whatever the element |
+| `GradientDescent` | `GDTrainingConfig` | free + one adjoint linear solve | exact `−α · dL/dθ` (non-local; see below) |
+
+Here `η` (`eta`) is the nudge strength and `α` (`alpha`) the learning rate. Each
+update is also multiplied by that element's per-parameter `learning_rates`.
+Updates are averaged over the batch and clipped to `param_ranges`.
+
+- The clamped targets `y_C` come from `clamp_method` (`'MSE'`,
+  `'overclamping'`, `'hinge'`, the cross-entropy variants, …). For the
+  coupled-learning family, `loss` (`'MSE'` or `'hinge'`) only changes what gets
+  logged. `CoupledLearningEtaZero` ignores `clamp_method` and `eta`: it clamps
+  outputs directly to `y`.
+- The **naive** rules always use the linear-resistor form `∂ρ/∂k = V²/2`. On
+  networks made only of `Resistor`s they match `CoupledLearning` /
+  `SymmetricCoupledLearning` exactly. With any other element they are a
+  heuristic, not the coupled-learning update.
+- `TestClassificationAccuracy(X, Y, model, CLTestingConfig(...))` runs only the
+  free phase and reports loss and accuracy on held-out data without changing
+  parameters.
 
 `GradientDescent` is the non-local reference baseline: it computes the *exact*
-`dL/dtheta` of the free-phase MSE loss and steps against it, so you can measure
-how much a local rule gives up. It runs only the free phase — the clamped phase
-is replaced by one linear "adjoint circuit" solve (implicit differentiation of
-the equilibrium; backprop through the solver is not available, since the inner
-relaxation updates voltages outside the autograd graph). Configure it with
+`dL/dtheta` of the free-phase loss (`loss='MSE'` or `'hinge'`) and steps against
+it, so you can measure how much a local rule gives up. It runs only the free
+phase — the clamped phase is replaced by one linear "adjoint circuit" solve
+(implicit differentiation of the equilibrium; backprop through the solver is not
+available, since the inner relaxation updates voltages outside the autograd
+graph). Configure it with
 `GDTrainingConfig(alpha=..., reg=..., solve_chunk_size=...)`; `reg` regularizes
 the adjoint solve when elements saturate to zero differential conductance, and
 `solve_chunk_size` bounds the `(batch, N_free, N_free)` memory on large

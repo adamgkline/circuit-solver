@@ -32,6 +32,7 @@ class BaseTrainingConfig:
     overclamp_gain: float = 200
     loss: str = 'MSE'       # key into loss_functions
     kappa: float = 0.0      # margin for the hinge loss / clamping
+    seed: Optional[int] = None  # seeds batch sampling with a private generator; None uses torch's global RNG
 
     def __post_init__(self):
         """Validate that either N_epochs or N_batches is provided, but warn if both are given"""
@@ -57,31 +58,6 @@ class CLTrainingConfig(BaseTrainingConfig):
 class CLTestingConfig(BaseTrainingConfig):
     """Configuration for testing circuit performance"""
     pass
-
-@dataclass
-class ILTrainingConfig(BaseTrainingConfig):
-    """Configuration for invariant learning training"""
-    eta: float = 1.0
-    alpha: float = 1.0
-
-@dataclass
-class AdjointTrainingConfig(BaseTrainingConfig):
-    """Configuration for adjoint learning training"""
-    eta: float = 1.0
-    alpha: float = 1.0
-
-@dataclass
-class GCLTrainingConfig(BaseTrainingConfig):
-    """Configuration for geometric coupled learning training"""
-    eta: float = 1.0
-    alpha: float = 1.0
-
-@dataclass
-class NCCLTrainingConfig(BaseTrainingConfig):
-    """Configuration for noise contrastive coupled learning training"""
-    eta: float = 1.0
-    alpha: float = 1.0
-    nu: float = 1.0
 
 @dataclass
 class GDTrainingConfig(BaseTrainingConfig):
@@ -181,7 +157,7 @@ def extract_training_params(config_cls=None, **params):
         valid_keys = {f.name for f in fields(config_cls)}
     else:
         valid_keys = {'x_nodes', 'y_nodes', 'batch_size', 'N_epochs', 'N_batches', 'eta', 'alpha', 'nu',
-                      'clamp_method', 'parameter_update_method', 'adam_config', 'loss', 'kappa'}
+                      'clamp_method', 'parameter_update_method', 'adam_config', 'loss', 'kappa', 'seed'}
     return {k: v for k, v in params.items() if k in valid_keys}
 
 def convert_to_tensors(X, Y):
@@ -283,6 +259,20 @@ clamping_functions = {
     'cross_entropy_natural' : ce_natural_clamping,
     'cross_entropy_legacy' : ce_legacy_clamping,
 }
+
+def get_batch_sampler(cfg, P):
+    """Return a function that draws distinct sample indices from range(P).
+
+    Draws come from torch's RNG, so tc.manual_seed makes them reproducible. Setting
+    cfg.seed instead gives the run its own generator, independent of the global state.
+    """
+    generator = tc.Generator().manual_seed(cfg.seed) if cfg.seed is not None else None
+
+    def sample_batch(batch_size=cfg.batch_size):
+        return tc.randperm(P, generator=generator)[:batch_size]
+
+    return sample_batch
+
 
 ###### PARAMETER UPDATE METHODS
 
@@ -406,10 +396,12 @@ def CoupledLearningEtaZero(X, Y, model, config=None, **params):
     compute_loss_function = loss_functions[cfg.loss]
     update_step = get_parameter_updater(cfg)
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Training loop
     for t in tqdm(range(N_batches)):
         # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
+        batch_inds = sample_batch()
         x = X[batch_inds]
         y = Y[batch_inds]
 
@@ -500,10 +492,12 @@ def CoupledLearning(X, Y, model, config=None, **params):
     compute_clamped_state = clamping_functions[cfg.clamp_method]
     update_step = get_parameter_updater(cfg)
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Training loop
     for t in tqdm(range(N_batches)):
         # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
+        batch_inds = sample_batch()
         x = X[batch_inds]
         y = Y[batch_inds]
 
@@ -593,10 +587,12 @@ def SymmetricCoupledLearning(X, Y, model, config=None, **params):
     compute_clamped_state = clamping_functions[cfg.clamp_method]
     update_step = get_parameter_updater(cfg)
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Training loop
     for t in tqdm(range(N_batches)):
         # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
+        batch_inds = sample_batch()
         x = X[batch_inds]
         y = Y[batch_inds]
 
@@ -690,10 +686,12 @@ def NaiveCoupledLearning(X, Y, model, config=None, **params):
     compute_clamped_state = clamping_functions[cfg.clamp_method]
     update_step = get_parameter_updater(cfg)
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Training loop
     for t in tqdm(range(N_batches)):
         # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
+        batch_inds = sample_batch()
         x = X[batch_inds]
         y = Y[batch_inds]
 
@@ -780,10 +778,12 @@ def NaiveSymmetricCoupledLearning(X, Y, model, config=None, **params):
     compute_clamped_state = clamping_functions[cfg.clamp_method]
     update_step = get_parameter_updater(cfg)
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Training loop
     for t in tqdm(range(N_batches)):
         # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
+        batch_inds = sample_batch()
         x = X[batch_inds]
         y = Y[batch_inds]
 
@@ -962,10 +962,12 @@ def GradientDescent(X, Y, model, config=None, **params):
     compute_loss_function = loss_functions[cfg.loss]
     compute_loss_gradient = get_loss_gradient(cfg)
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Training loop
     for t in tqdm(range(N_batches)):
         # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
+        batch_inds = sample_batch()
         x = X[batch_inds]
         y = Y[batch_inds]
 
@@ -1048,6 +1050,8 @@ def TestClassificationAccuracy(X, Y, model, config=None, **params):
     # Get loss function
     compute_loss_function = loss_functions[cfg.loss]
 
+    sample_batch = get_batch_sampler(cfg, P)
+
     # Process all batches
     for batch_idx in tqdm(range(N_batches), desc='Testing'):
         # Sample batch indices
@@ -1056,7 +1060,7 @@ def TestClassificationAccuracy(X, Y, model, config=None, **params):
             # Use all samples if batch size >= dataset size
             batch_inds = list(range(P))
         else:
-            batch_inds = random.sample(range(P), actual_batch_size)
+            batch_inds = sample_batch(actual_batch_size)
 
         # Get batch data
         x = X[batch_inds, :]
@@ -1092,378 +1096,3 @@ def TestClassificationAccuracy(X, Y, model, config=None, **params):
         'loss_stdev': loss_stdev,               # scalar
     }
     return performance
-
-
-# ============================================================================
-# Experimental learning rule training functions
-# ============================================================================
-
-
-def GeoCoupledLearning(X, Y, model, config=None, **params):
-    # Handle configuration
-    if config is not None:
-        if isinstance(config, GCLTrainingConfig):
-            cfg = config
-        else:
-            raise TypeError("config must be a GCLTrainingConfig object")
-    else:
-        param_dict = extract_training_params(**params)
-        cfg = GCLTrainingConfig(**param_dict)
-
-    # Convert and validate data
-    X, Y = convert_to_tensors(X, Y)
-    P, N, M = validate_data_shapes(X, Y)
-
-    # Setup
-    N_edges = model.circuit.number_of_edges()
-    batches_per_epoch = P // cfg.batch_size
-    N_batches = cfg.N_batches if cfg.N_batches is not None else int(batches_per_epoch * cfg.N_epochs)
-
-    # Resolve node indices
-    x_nodes, y_nodes = resolve_node_indices(cfg.x_nodes, cfg.y_nodes, model)
-    x_inds = utils.nodes_to_inds(x_nodes, model.circuit)
-    y_inds = utils.nodes_to_inds(y_nodes, model.circuit)
-
-    # Initialize tracking arrays
-    param_history = initialize_param_history(model)
-    loss = np.zeros(N_batches)
-    accuracy = np.zeros(N_batches)
-
-    def compute_d_theta(V_F, V_C, layer):
-        # D_V = (V_F - V_C)[:,None]       # Note: V_edge has a negative sign in it, i.e. model.V_edge() 
-
-        return layer.learning_rates * cfg.alpha / cfg.eta * layer.theta * tc.mean(((V_F**2 - V_C**2) / V_F / V_C)[:,None], axis=0)
-        
-    compute_loss_function = loss_functions[cfg.loss]
-
-    # Training loop
-    for t in tqdm(range(N_batches)):
-        # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
-        x = X[batch_inds]
-        y = Y[batch_inds]
-
-        # Ensure tensors are on correct device and dtype
-        x = x.to(dtype=model.dtype, device=model.device)
-        y = y.to(dtype=model.dtype, device=model.device)
-
-        # Compute free and clamped states
-        model.set_inputs(x_nodes)
-        V_node_F, _ = model(x)
-        y_F = V_node_F[:, y_inds]
-        V_edge_F = model.V_edge() 
-
-        # Compute clamped state
-        y_C = cfg.eta * y + (1 - cfg.eta) * y_F.detach()
-
-        model.set_inputs(x_nodes, y_nodes)
-        _ = model(x, y_C)
-        V_edge_C = model.V_edge()
-        
-        # update parameters and history
-        for element_name, layer in model.element_layers.items():
-            edge_inds = model.element_to_inds[element_name]
-            V_F = V_edge_F[:, edge_inds]      
-            V_C = V_edge_C[:, edge_inds]
-
-            # apply parameter gradients
-            # theta = layer.theta.data
-            # d_theta = compute_d_theta(V_F, V_C, layer)
-            # layer.update_parameters(theta + d_theta)
-            layer.theta.data += compute_d_theta(V_F, V_C, layer)
-            layer.clip_parameters()         # enforce limits on model parameter ranges
-            
-            # param_history[element + '_step'].append(d_theta.clone().detach().numpy())
-            param_history[element_name].append(layer.theta.data.cpu().clone().detach().numpy())
-
-        # record performance on batch
-        loss_batch = compute_loss_function(y, y_F, cfg) / cfg.batch_size
-        accuracy_batch = argmax_classification_accuracy(y, y_F) / cfg.batch_size
-        loss[t] = loss_batch.detach()
-        accuracy[t] = accuracy_batch.detach()
-
-    return finalize_history(param_history, loss, accuracy)
-
-def AdjointLearning(X, Y, model, config=None, **params):
-    # Handle configuration
-    if config is not None:
-        if isinstance(config, AdjointTrainingConfig):
-            cfg = config
-        else:
-            raise TypeError("config must be a AdjointTrainingConfig object")
-    else:
-        param_dict = extract_training_params(config_cls=AdjointTrainingConfig, **params)
-        cfg = AdjointTrainingConfig(**param_dict)
-
-    # Convert and validate data
-    X, Y = convert_to_tensors(X, Y)
-    P, N, M = validate_data_shapes(X, Y)
-
-    # Setup
-    N_edges = model.circuit.number_of_edges()
-    batches_per_epoch = P // cfg.batch_size
-    N_batches = cfg.N_batches if cfg.N_batches is not None else int(batches_per_epoch * cfg.N_epochs)
-
-    # Resolve node indices
-    x_nodes, y_nodes = resolve_node_indices(cfg.x_nodes, cfg.y_nodes, model)
-    x_inds = utils.nodes_to_inds(x_nodes, model.circuit)
-    y_inds = utils.nodes_to_inds(y_nodes, model.circuit)
-
-    # Initialize tracking arrays
-    param_history = initialize_param_history(model)
-    loss = np.zeros(N_batches)
-    accuracy = np.zeros(N_batches)
-
-    def compute_d_theta(V_F, V_C, layer):
-        D_V = (V_F - V_C)[:,None]       # Note: V_edge has a negative sign in it, i.e. model.V_edge() 
-        return layer.learning_rates * cfg.alpha / cfg.eta * tc.mean(D_V * V_F[:,None], axis=0)
-
-    compute_loss_function = loss_functions[cfg.loss]
-    compute_clamped_state = clamping_functions[cfg.clamp_method]
-
-    # Training loop
-    for t in tqdm(range(N_batches)):
-        # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
-        x = X[batch_inds]
-        y = Y[batch_inds]
-
-        # Ensure tensors are on correct device and dtype
-        x = x.to(dtype=model.dtype, device=model.device)
-        y = y.to(dtype=model.dtype, device=model.device)
-
-        # Compute free and clamped states
-        model.set_inputs(x_nodes)
-        V_node_F, _ = model(x)
-        y_F = V_node_F[:, y_inds]
-        V_edge_F = model.V_edge() 
-
-        # Compute clamped state
-        y_C = compute_clamped_state(y, y_F.detach(), cfg)
-
-        model.set_inputs(x_nodes, y_nodes)
-        _ = model(x, y_C)
-        V_edge_C = model.V_edge()
-        
-        # update parameters and history
-        for element_name, layer in model.element_layers.items():
-            edge_inds = model.element_to_inds[element_name]
-            V_F = V_edge_F[:, edge_inds]      
-            V_C = V_edge_C[:, edge_inds]
-
-            # apply parameter gradients
-            # theta = layer.theta.data
-            # d_theta = compute_d_theta(V_F, V_C, layer)
-            # layer.update_parameters(theta + d_theta)
-            layer.theta.data += compute_d_theta(V_F, V_C, layer)
-            layer.clip_parameters()         # enforce limits on model parameter ranges
-            
-            # param_history[element + '_step'].append(d_theta.clone().detach().numpy())
-            param_history[element_name].append(layer.theta.data.cpu().clone().detach().numpy())
-
-        # record performance on batch
-        loss_batch = compute_loss_function(y, y_F, cfg) / cfg.batch_size
-        accuracy_batch = argmax_classification_accuracy(y, y_F) / cfg.batch_size
-        loss[t] = loss_batch.detach()
-        accuracy[t] = accuracy_batch.detach()
-
-    return finalize_history(param_history, loss, accuracy)
-
-def InvariantLearning(X, Y, model, config=None, **params):
-    # Handle configuration
-    if config is not None:
-        if isinstance(config, ILTrainingConfig):
-            cfg = config
-        else:
-            raise TypeError("config must be a ILTrainingConfig object")
-    else:
-        param_dict = extract_training_params(**params)
-        cfg = ILTrainingConfig(**param_dict)
-
-    # Convert and validate data
-    X, Y = convert_to_tensors(X, Y)
-    P, N, M = validate_data_shapes(X, Y)
-
-    # Setup
-    N_edges = model.circuit.number_of_edges()
-    batches_per_epoch = P // cfg.batch_size
-    N_batches = cfg.N_batches if cfg.N_batches is not None else int(batches_per_epoch * cfg.N_epochs)
-
-    # Resolve node indices
-    x_nodes, y_nodes = resolve_node_indices(cfg.x_nodes, cfg.y_nodes, model)
-    x_inds = utils.nodes_to_inds(x_nodes, model.circuit)
-    y_inds = utils.nodes_to_inds(y_nodes, model.circuit)
-
-    # Initialize tracking arrays
-    param_history = initialize_param_history(model)
-    loss = np.zeros(N_batches)
-    accuracy = np.zeros(N_batches)
-
-    def compute_d_theta(V_F, V_C, layer):
-        D_V = (V_F - V_C)[:,None]       # Note: V_edge has a negative sign in it, i.e. model.V_edge() is -Del @ V_node
-        d_gamma_d_x = layer.d_gamma_d_x(V_F)[:,None]
-        d_gamma_d_theta = layer.d_gamma_d_theta(V_F)
-        return layer.learning_rates * cfg.alpha / cfg.eta * tc.mean(d_gamma_d_x / d_gamma_d_theta * D_V, axis=0)
-        # return layer.learning_rates * cfg.alpha / cfg.eta * layer.theta * tc.mean(D_V / V_F[:,None], axis=0)
-        # return layer.learning_rates * cfg.alpha / cfg.eta * layer.theta * tc.mean(D_V * V_F[:,None], axis=0)
-        
-    compute_loss_function = loss_functions[cfg.loss]
-
-    # Training loop
-    for t in tqdm(range(N_batches)):
-        # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
-        x = X[batch_inds]
-        y = Y[batch_inds]
-
-        # Ensure tensors are on correct device and dtype
-        x = x.to(dtype=model.dtype, device=model.device)
-        y = y.to(dtype=model.dtype, device=model.device)
-
-        # Compute free and clamped states
-        model.set_inputs(x_nodes)
-        V_node_F, _ = model(x)
-        y_F = V_node_F[:, y_inds]
-        V_edge_F = model.V_edge() 
-
-        # Compute clamped state
-        y_C = cfg.eta * y + (1 - cfg.eta) * y_F.detach()
-
-        model.set_inputs(x_nodes, y_nodes)
-        _ = model(x, y_C)
-        V_edge_C = model.V_edge()
-        
-        # update parameters and history
-        for element_name, layer in model.element_layers.items():
-            edge_inds = model.element_to_inds[element_name]
-            V_F = V_edge_F[:, edge_inds]      
-            V_C = V_edge_C[:, edge_inds]
-
-            # apply parameter gradients
-            # theta = layer.theta.data
-            # d_theta = compute_d_theta(V_F, V_C, layer)
-            # layer.update_parameters(theta + d_theta)
-            layer.theta.data += compute_d_theta(V_F, V_C, layer)
-            layer.clip_parameters()         # enforce limits on model parameter ranges
-            
-            # param_history[element + '_step'].append(d_theta.clone().detach().numpy())
-            param_history[element_name].append(layer.theta.data.cpu().clone().detach().numpy())
-
-        # record performance on batch
-        loss_batch = compute_loss_function(y, y_F, cfg) / cfg.batch_size
-        accuracy_batch = argmax_classification_accuracy(y, y_F) / cfg.batch_size
-        loss[t] = loss_batch.detach()
-        accuracy[t] = accuracy_batch.detach()
-
-    return finalize_history(param_history, loss, accuracy)
-
-def NCCoupledLearning(X, Y, model, config=None, **params):
-    """
-    Noise contrastive coupled learning
-    """
-    # Handle configuration
-    if config is not None:
-        if isinstance(config, NCCLTrainingConfig):
-            cfg = config
-        else:
-            raise TypeError("config must be a NCCLTrainingConfig object")
-    else:
-        param_dict = extract_training_params(**params)
-        cfg = NCCLTrainingConfig(**param_dict)
-
-    # Convert and validate data
-    X, Y = convert_to_tensors(X, Y)
-    P, N, M = validate_data_shapes(X, Y)
-
-    # Setup
-    N_edges = model.circuit.number_of_edges()
-    batches_per_epoch = P // cfg.batch_size
-    N_batches = cfg.N_batches if cfg.N_batches is not None else int(batches_per_epoch * cfg.N_epochs)
-
-    # Resolve node indices
-    x_nodes, y_nodes = resolve_node_indices(cfg.x_nodes, cfg.y_nodes, model)
-    x_inds = utils.nodes_to_inds(x_nodes, model.circuit)
-    y_inds = utils.nodes_to_inds(y_nodes, model.circuit)
-
-    # Initialize tracking arrays
-    param_history = initialize_param_history(model)
-    loss = np.zeros(N_batches)
-    accuracy = np.zeros(N_batches)
-
-    compute_loss_function = loss_functions[cfg.loss]
-
-    # Training loop
-    for t in tqdm(range(N_batches)):
-        # Sample batch
-        batch_inds = random.sample(range(P), cfg.batch_size)
-        x = X[batch_inds]
-        y = Y[batch_inds]
-        P_batch = x.shape[0]
-
-        # Ensure tensors are on correct device and dtype
-        x = x.to(dtype=model.dtype, device=model.device)
-        y = y.to(dtype=model.dtype, device=model.device)
-
-        # Compute free and clamped states
-        model.set_inputs(x_nodes)
-        V_node_f, _ = model(x)      # get free node voltages (to build clamped state)
-        y_f = V_node_f[:, y_inds].detach()
-        V_edge_f = model.V_edge()
-
-        # Compute clamped state
-        y_c = cfg.eta * y + (1 - cfg.eta) * y_f    #  build clamped state
-        model.set_inputs(x_nodes, y_nodes)
-        _ = model(x, y_c)
-        V_edge_c = model.V_edge()
-
-        # Compute negative clamped states
-        classes = tc.unique(y, dim=0)   # get all unique output states in batch
-        N_classes = len(classes)
-        V_edge_n = tc.zeros((N_classes, P_batch, N_edges))
-        for k, cur_y in enumerate(classes):
-            cur_y = cur_y[None, :]
-            y_n = cfg.eta * cur_y + (1 - cfg.eta) * y_f
-            _ = model(x, y_n)
-            V_edge_n[k] = model.V_edge()
-        
-        # update parameters and history
-        for element_name, layer in model.element_layers.items():
-            edge_inds = model.element_to_inds[element_name]
-            N_edges_cur = layer.N_edges
-            V_f = V_edge_f[:, edge_inds]      
-            V_c = V_edge_c[:, edge_inds]
-            V_n = V_edge_n[:, :, edge_inds].reshape(N_classes * P_batch, N_edges_cur)       # This combines the negative class and batch indices. Pytorch reshapes according to the rightmost index changing the fastest. Hence if A has shape (2,3,4), then A[1,0,:] is equivalent to A.reshape(6,4)[3,:]. Therefore the ordering after reshaping here is like (c1 p1, c1 p2, c1 p3,... c1 pP, c2 p1, ...), where c1 means class 1 and p1 means point 1.
-
-            # compute gradients
-            grad_rho_f = tc.mean(layer.d_rho_d_theta(V_f), axis=0)
-            grad_rho_c = tc.mean(layer.d_rho_d_theta(V_c), axis=0)
-            grad_rho_n = tc.mean(layer.d_rho_d_theta(V_n), axis=0)      # includes a factor of 1 / N_classes due to mean, since d_rho_d_theta has shape (P_batch * N_classes, )
-
-            # apply parameter gradients
-            K = N_batches
-            d_theta = - layer.learning_rates * cfg.alpha / cfg.eta * (
-                (1 + cfg.nu / (K - 1)) * grad_rho_c \
-                - (1 - cfg.nu) * grad_rho_f \
-                - K / (K - 1) * cfg.nu * grad_rho_n
-            )
-            # K = N_batches
-            # d_theta = - layer.learning_rates * cfg.alpha / cfg.eta * (
-            #     (1 + cfg.nu / K) * grad_rho_c \
-            #     - grad_rho_f \
-            #     - cfg.nu * grad_rho_n
-            # )
-
-            layer.theta.data += d_theta
-            # layer.theta.data += compute_d_theta(V_F, V_C, V_N, layer)
-            layer.clip_parameters()         # enforce limits on model parameter ranges
-            
-            # param_history[element + '_step'].append(d_theta.clone().detach().numpy())
-            param_history[element_name].append(layer.theta.data.cpu().clone().detach().numpy())
-
-        # record performance on batch
-        loss_batch = compute_loss_function(y, y_f, cfg) / cfg.batch_size
-        accuracy_batch = argmax_classification_accuracy(y, y_f) / cfg.batch_size
-        loss[t] = loss_batch.detach()
-        accuracy[t] = accuracy_batch.detach()
-
-    return finalize_history(param_history, loss, accuracy)

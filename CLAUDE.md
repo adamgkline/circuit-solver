@@ -34,6 +34,12 @@ learning rules update `layer.theta.data` in place, outside the autograd graph.
   function only to that element's edge indices, so all edges are processed in
   one `(batch, N_edges)` tensor. `model.element_to_inds[name]` gives the indices;
   `model.element_layers[name]` gives the trainable layer.
+- **Column `j` of `layer.theta` is the element's `j`-th edge in the user's
+  `element_dict` list order**, which need not be sorted. `MaskedNonlinearity`
+  indexes with the integer `element_to_inds` (not a boolean mask, which would
+  silently reorder to ascending). Anything selecting an element's edges must use
+  `element_to_inds` in that order.
+- `ElementLayer` builds `theta` (and its buffers) in the model's `cfg.dtype`.
 
 ## Elements (`elements.py`)
 
@@ -51,8 +57,11 @@ learning rules update `layer.theta.data` in place, outside the autograd graph.
 - `element.name` must be unique within a circuit. `Circuit.__init__` auto-renames
   duplicates (with a warning) and identifies elements by `name`, not by object.
 - Pickling matters here (experiments are pickled). That's why reversed functions
-  use the `ReversedFunction` class instead of a lambda, and why
-  `circuit.elements` is stored as a `set`.
+  use the `ReversedFunction` class instead of a lambda. `circuit.elements` is a
+  `list` in `element_dict` order (not a set), so layer creation order and RNG
+  draws at init are deterministic.
+- `Circuit.__init__` rejects an edge assigned more than once (across elements or
+  within one element's list).
 
 ## The solver (`CircuitModel`, `circuit.py`)
 
@@ -67,9 +76,9 @@ learning rules update `layer.theta.data` in place, outside the autograd graph.
   rebuilds `Del_clamped`/`Del_free`. Note `node_type_dict` values are node labels,
   not positional indices; `set_inputs` derives `clamped_inds`/`free_inds` from
   them via `utils.nodes_to_inds`.
-- **Two physical objectives** (`mode`): `'cocontent'` (default; minimize summed
-  `rho`) and `'current'` (minimize squared node current = enforce KCL). They
-  should agree at equilibrium; cocontent is the smoother objective.
+- **Physical objective**: the solver minimizes the total cocontent (summed
+  `rho`). A `'current'` mode (minimize squared node current) used to exist but was
+  removed: it summed over clamped nodes too and gave wrong equilibria.
 - **LBFGS default `N_optim_steps=3`** — that's intentional (LBFGS does many
   internal evals per step). Adam default is 200 steps, lr 0.1. LBFGS is noted to
   struggle at large batch size.
@@ -95,6 +104,12 @@ All training functions share the signature `Fn(X, Y, model, config=None,
 3. for each element layer: `layer.theta.data += compute_d_theta(...)` then
    `layer.clip_parameters()`,
 4. log `theta`, loss, accuracy; return via `finalize_history`.
+
+Batches are drawn by `get_batch_sampler(cfg, P)`, which uses torch's RNG, so
+`tc.manual_seed` makes a run reproducible; `cfg.seed` gives the run a private
+generator instead. Don't reintroduce Python's `random` module for sampling; it
+isn't covered by torch seeding. (The experimental rules in HEAD still use
+`random.sample`, which is why `import random` stays.)
 
 The rules differ **only** in `compute_d_theta` (the local update) and in how many
 clamped states they compute (symmetric uses ±; noise-contrastive adds per-class
@@ -174,9 +189,6 @@ makes the hinge path reduce bit-identically to MSE.
   `Circuit` doesn't set. Will `NameError`/`AttributeError`.
 - `learning.constant_clamping`, `learning.distance_classification_accuracy`
   — empty stubs (return `None`).
-- `learning.InvariantLearning` — runs, but its parameter update goes `NaN`
-  within the first couple of batches on a plain resistor network. The loss
-  dispatch is fine; the rule itself needs a look.
 
 These are annotated inline with `# TODO`/`# BUG`. If asked to work on
 layer-graph or hinge loss, these are the starting points.
@@ -198,7 +210,8 @@ layer-graph or hinge loss, these are the starting points.
   the README quickstart) with a handful of nodes, `es.Resistor()`, and run a
   few batches of `CoupledLearning` on random `(X, Y)`. If loss doesn't error and
   parameters stay within `param_ranges`, the plumbing is intact.
-- For solver changes, compare `mode='cocontent'` vs `mode='current'` equilibria —
-  they should give near-identical `V_node`.
+- For solver changes, check a voltage divider against the hand-computed answer,
+  and check that the free-node currents (`model.I_node()` at the free indices)
+  are ~0 at equilibrium.
 - Watch for graph-ordering regressions: test with nodes added in a
   non-sorted/non-contiguous order, since that's where past bugs lived.

@@ -21,7 +21,6 @@ class CircuitModelConfig:
         optimizer (str): Optimizer type ('adam' or 'lbfgs'). Note: lbfgs suffers at larger batch sizes as of 25.10.08
         HIGH_voltage (float): Voltage for HIGH reference nodes
         LOW_voltage (float): Voltage for LOW reference nodes
-        mode (str): Physical objective function ('cocontent' or 'current')
         dtype (torch.dtype): Default tensor data type
         use_sparse: (bool): Whether to use sparse tensor representation for incidence matrices
     """
@@ -31,7 +30,6 @@ class CircuitModelConfig:
     optimizer: str = 'lbfgs'    
     HIGH_voltage: float = 1.
     LOW_voltage: float = -1.
-    mode: str = 'cocontent'
     dtype: tc.dtype = tc.float32
     use_gpu: bool = False           # having trouble with SparseMPS backend right now
     use_sparse: bool = False         # use sparse tensor representation for incidence matrices
@@ -120,7 +118,7 @@ class Circuit(nx.DiGraph):
 
         # Check for duplicate element names and make them unique
         elements = element_dict.keys()
-        self.elements = set(elements)   # Needed for pickle-ability 
+        self.elements = list(elements)   # list, not dict_keys, for pickle-ability; keeps element_dict order so layer creation (and RNG draws) are deterministic
         element_names = [element.name for element in elements]
         if len(element_names) != len(set(element_names)):
             import warnings
@@ -170,6 +168,10 @@ class Circuit(nx.DiGraph):
         
         # Check to see if every edge in the graph has an element. If not, throw an error.
         covered_set = set(covered_edges)
+        if len(covered_edges) != len(covered_set):
+            from collections import Counter
+            duplicates = [edge for edge, count in Counter(covered_edges).items() if count > 1]
+            raise ValueError(f"Edges {duplicates} are assigned more than once in element_dict")
         edge_set = set(self.edges())
         if not edge_set.issubset(covered_set):
             missing_edges = edge_set - covered_set
@@ -266,14 +268,8 @@ class CircuitModel(nn.Module):
         self.HIGH_voltage = cfg.HIGH_voltage
         self.LOW_voltage = cfg.LOW_voltage
 
-        # This needs to happen after allocations are made
-        # set optimization mode
-        self.physical_objective_dict = {
-            'cocontent': self.cocontent_objective,
-            'current': self.node_current_objective
-        }
-        self.mode = cfg.mode
-        self.set_physical_objective(self.mode)
+        # The solver relaxes free-node voltages by minimizing the total cocontent
+        self.physical_objective = self.cocontent_objective
         self.N_optim_steps = cfg.N_optim_steps
         self.optim_lr = cfg.optim_lr
         self.optimizer_type = cfg.optimizer
@@ -367,7 +363,7 @@ class CircuitModel(nn.Module):
             N_edges = len(edges)
             
             # Create one ElementLayer instance per element type
-            element_layer = ElementLayer(element, N_edges)
+            element_layer = ElementLayer(element, N_edges, dtype=self.dtype)
             
             # Store the shared layer and its edge indices
             self.element_layers[element.name] = element_layer
@@ -472,17 +468,6 @@ class CircuitModel(nn.Module):
             
         self.d_gamma_d_x = nn.Sequential(*masked_d_gamma_d_x_nonlinearities)
 
-    def set_physical_objective(self, mode):
-        """
-        Set the physical objective function for circuit optimization.
-        
-        Args:
-            mode (str): Either 'cocontent' for cocontent minimization or 
-                       'current' for current minimization
-        """
-        # check to see if mode is in self.physical_objective_dict. If not, throw warning and pick default
-        self.physical_objective = self.physical_objective_dict[mode]
-    
     def clip_all_parameters(self):
         """
         Clip all element layer parameters to their allowed ranges
@@ -847,20 +832,6 @@ class CircuitModel(nn.Module):
         # Above options seem to give issues for LBFGS at large batch size
         return tc.sum(tc.mean(self.rho(self.V_edge()), axis=0))
 
-    def node_current_objective(self):
-        """
-        Compute current minimization objective function.
-        
-        Minimizes the sum of squared node currents, which enforces
-        Kirchhoff's current law (all node currents should be zero at equilibrium).
-        
-        Returns:
-            torch.Tensor: Mean squared node current across batch and nodes (scalar)
-        """
-        # return sum of squares of currents on free nodes
-        # return tc.sum(self.I_node()**2, axis=1)
-        return tc.mean(self.I_node()**2)
-
     def plot_layer_state(self, layer_name, ax=None, figsize=[12,8], include_lines=False, **kwargs):
         layer = self.element_layers[layer_name]
         edge_inds = self.element_to_inds[layer_name]
@@ -962,15 +933,13 @@ class MaskedNonlinearity(nn.Module):
         """
         super().__init__()
         self.nonlinearity = nonlinearity
-        
-        # Create both mask and inverse mask for efficiency
-        mask = tc.zeros(total_dim, dtype=tc.bool)
+
+        # Index in the given order (not a boolean mask, which would always select in ascending
+        # order) so that column j of the nonlinearity's input is the element's j-th listed edge,
+        # matching model.element_to_inds as used by the learning rules.
         if isinstance(indices, slice):
-            mask[indices] = True
-        else:
-            mask[tc.tensor(indices)] = True
-            
-        self.register_buffer('mask', mask)
+            indices = range(total_dim)[indices]
+        self.register_buffer('inds', tc.as_tensor(list(indices), dtype=tc.long))
         
     def forward(self, x):
         """
@@ -980,9 +949,9 @@ class MaskedNonlinearity(nn.Module):
             x (torch.Tensor): Input tensor with shape (..., total_dim)
         
         Returns:
-            torch.Tensor: Modified tensor with nonlinearity applied to masked indices
+            torch.Tensor: Modified tensor with nonlinearity applied to the selected indices
         """
-        x[..., self.mask] = self.nonlinearity(x[..., self.mask])
+        x[..., self.inds] = self.nonlinearity(x[..., self.inds])
         return x
 
 
@@ -1018,7 +987,7 @@ class ElementLayer(nn.Module):
         >>> conductance = layer.gamma(x)
         >>> d_conductance = layer.d_gamma_d_x(x)
     """
-    def __init__(self, element, N_edges, trainable=True):
+    def __init__(self, element, N_edges, trainable=True, dtype=tc.float32):
         """
         Initialize an ElementLayer for a specific circuit element type.
 
@@ -1026,6 +995,7 @@ class ElementLayer(nn.Module):
             element (ResistiveElement): Circuit element defining constitutive relations
             edges (list): List of edges where this element type is present
             trainable (bool): Whether parameters should be trainable
+            dtype (torch.dtype): Data type of the parameters (should match the model's dtype)
         """
 
         super(ElementLayer, self).__init__()
@@ -1034,15 +1004,16 @@ class ElementLayer(nn.Module):
         # self.edge_inds =
         self.N_params = element.N_params
         self.N_edges = N_edges
+        self.dtype = dtype
 
         # Build per-parameter learning rate mask of shape (N_params, 1) so it
         # broadcasts correctly against gradient tensors of shape (N_params, N_edges).
         if trainable and element.learning_rates is not None:
-            lr = tc.tensor(element.learning_rates, dtype=tc.float32).reshape(self.N_params, 1)
+            lr = tc.tensor(element.learning_rates, dtype=dtype).reshape(self.N_params, 1)
         elif trainable:
-            lr = tc.ones(self.N_params, 1, dtype=tc.float32)
+            lr = tc.ones(self.N_params, 1, dtype=dtype)
         else:
-            lr = tc.zeros(self.N_params, 1, dtype=tc.float32)
+            lr = tc.zeros(self.N_params, 1, dtype=dtype)
         self.register_buffer('_learning_rates', lr)
 
         # Add parameters (e.g. conductance)
@@ -1071,6 +1042,7 @@ class ElementLayer(nn.Module):
         """
         N_params, N_edges = shape
         element = self.element
+        dtype = self.dtype
 
         if element.init_mode == 'constant':
             # Initialize with constant values
@@ -1079,19 +1051,19 @@ class ElementLayer(nn.Module):
 
             # Allow single value or list of values
             if isinstance(element.init_params, (int, float)):
-                values = tc.full(shape, element.init_params)
+                values = tc.full(shape, element.init_params, dtype=dtype)
             else:
                 # Assume list of values, one per parameter
                 if len(element.init_params) != N_params:
                     raise ValueError(f"init_params length ({len(element.init_params)}) must match N_params ({N_params}) for element '{element.name}'")
-                values = tc.tensor(element.init_params, dtype=tc.float32)[:, None].expand(shape).clone()
+                values = tc.tensor(element.init_params, dtype=dtype)[:, None].expand(shape).clone()
 
         elif element.init_mode == 'uniform':
             # Initialize uniformly within param_ranges
-            param_ranges = tc.tensor(element.param_ranges, dtype=tc.float32)
+            param_ranges = tc.tensor(element.param_ranges, dtype=dtype)
             param_lower = param_ranges[:, 0, None]
             param_upper = param_ranges[:, 1, None]
-            values = tc.rand(shape) * (param_upper - param_lower) + param_lower
+            values = tc.rand(shape, dtype=dtype) * (param_upper - param_lower) + param_lower
 
         elif element.init_mode == 'normal':
             # Initialize with normal distribution
@@ -1102,14 +1074,14 @@ class ElementLayer(nn.Module):
             if isinstance(element.init_params[0], (int, float)):
                 # Single (mean, std) for all parameters
                 mean, std = element.init_params
-                values = tc.randn(shape) * std + mean
+                values = tc.randn(shape, dtype=dtype) * std + mean
             else:
                 # List of (mean, std) tuples, one per parameter
                 if len(element.init_params) != N_params:
                     raise ValueError(f"init_params length ({len(element.init_params)}) must match N_params ({N_params}) for element '{element.name}'")
-                values = tc.zeros(shape)
+                values = tc.zeros(shape, dtype=dtype)
                 for i, (mean, std) in enumerate(element.init_params):
-                    values[i] = tc.randn(N_edges) * std + mean
+                    values[i] = tc.randn(N_edges, dtype=dtype) * std + mean
 
         elif element.init_mode == 'geometric_mean':
             # Initialize with geometric mean of param_ranges (default behavior).
@@ -1117,7 +1089,7 @@ class ElementLayer(nn.Module):
             # sqrt(lo * hi) is imaginary (NaN) when lo < 0 < hi.
             # Note: tc.where evaluates both branches before selecting, so the product
             # must be clamped to >=0 before sqrt to avoid NaN poisoning the result.
-            param_ranges = tc.tensor(element.param_ranges, dtype=tc.float32)
+            param_ranges = tc.tensor(element.param_ranges, dtype=dtype)
             lo, hi = param_ranges[:, 0], param_ranges[:, 1]
             both_nonneg = (lo >= 0) & (hi >= 0)
             geom_mean = tc.where(
@@ -1125,7 +1097,7 @@ class ElementLayer(nn.Module):
                 tc.sqrt((lo * hi).clamp(min=0)),  # clamp prevents sqrt(NaN) in unused branch
                 (lo + hi) / 2,                    # midpoint for ranges that span zero
             )
-            values = tc.ones(shape) * geom_mean[:, None]
+            values = tc.ones(shape, dtype=dtype) * geom_mean[:, None]
 
         else:
             raise ValueError(f"Unknown init_mode '{element.init_mode}' for element '{element.name}'. "
@@ -1155,7 +1127,7 @@ class ElementLayer(nn.Module):
             self.absorb_mask.fill_(True)
 
     def set_parameters(self, theta):
-        self.theta.data = tc.tensor(theta)
+        self.theta.data = tc.as_tensor(theta, dtype=self.theta.dtype, device=self.theta.device)
         self.clip_parameters()
 
     def clip_parameters(self):  
